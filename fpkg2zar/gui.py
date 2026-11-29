@@ -3,17 +3,21 @@
 from __future__ import annotations
 
 import os
+import html
 import re
 import shutil
 import sys
+import base64
+import subprocess
+import tempfile
 import threading
 import time
 import traceback
 
-from PyQt6.QtCore import QEvent, QObject, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
-from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QPalette, QPixmap
+from PyQt6.QtCore import QDir, QEvent, QObject, QSettings, Qt, QThread, QTimer, QUrl, pyqtSignal
+from PyQt6.QtGui import QAction, QColor, QDesktopServices, QFont, QIcon, QImageReader, QPalette, QPixmap
 from PyQt6.QtWidgets import (
-    QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout,
+    QAbstractItemView, QApplication, QCheckBox, QDialog, QFileDialog, QFrame, QGridLayout, QGroupBox, QHBoxLayout, QSplitter,
     QHeaderView, QLabel, QLineEdit, QMainWindow, QPlainTextEdit, QProgressBar, QPushButton,
     QScrollArea, QSlider, QSpinBox, QTabWidget, QTableWidget, QTableWidgetItem, QTextBrowser, QVBoxLayout, QWidget,
 )
@@ -21,7 +25,180 @@ from PyQt6.QtWidgets import (
 from . import __version__
 from . import astrohybrid_fix  # TEMPORARY: remove when AstroHybrid fixes its .zar bug
 from .convert import Options, Progress, convert, estimate_ratio, estimate_size, human, inspect, sample_package
-from .errors import Cancelled
+from .errors import Cancelled, Paused
+from . import explorer
+from . import updater
+
+
+class UpdateCheckWorker(QObject):
+    done = pyqtSignal(object, str, bool)
+
+    def __init__(self, current_version: str, manual: bool = False):
+        super().__init__()
+        self.current_version = current_version
+        self.manual = manual
+
+    def run(self):
+        try:
+            self.done.emit(updater.latest_release(self.current_version), "", self.manual)
+        except Exception as e:  # noqa: BLE001
+            self.done.emit(None, str(e), self.manual)
+
+
+class UpdateDownloadWorker(QObject):
+    done = pyqtSignal(str, str, str)
+
+    def __init__(self, release: dict):
+        super().__init__()
+        self.release = release
+
+    def run(self):
+        try:
+            path, digest = updater.download_verified(self.release)
+            self.done.emit(path, digest, "")
+        except Exception as e:  # noqa: BLE001
+            self.done.emit("", "", str(e))
+
+
+class UpdateDialog(QDialog):
+    """Release notes and checksum-verified portable update installer."""
+    def __init__(self, parent, release: dict):
+        super().__init__(parent)
+        self.release = release
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setMinimumSize(560, 440)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        root = QWidget(self)
+        root.setObjectName("dialogroot")
+        outer.addWidget(root)
+        layout = QVBoxLayout(root)
+        layout.setContentsMargins(14, 10, 14, 14)
+        head = QHBoxLayout()
+        title = QLabel(f"Update available — {html.escape(str(release['tag']))}")
+        title.setObjectName("dlgtitle")
+        head.addWidget(title)
+        head.addStretch()
+        close = QPushButton("×")
+        close.setObjectName("winclose")
+        close.setFixedSize(40, 28)
+        close.clicked.connect(self.reject)
+        head.addWidget(close)
+        layout.addLayout(head)
+        self.notes = QPlainTextEdit()
+        self.notes.setReadOnly(True)
+        self.notes.setPlainText(str(release.get("body") or "No release notes were provided."))
+        layout.addWidget(self.notes, 1)
+        self.status = QLabel("Update SHA-256 will be checked before installation.")
+        self.status.setObjectName("subtitle")
+        self.status.setWordWrap(True)
+        layout.addWidget(self.status)
+        self.progress = QProgressBar()
+        self.progress.setRange(0, 1)
+        self.progress.setValue(0)
+        self.progress.hide()
+        layout.addWidget(self.progress)
+        row = QHBoxLayout()
+        self.page = QPushButton("Release page")
+        self.page.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(release["html_url"])))
+        row.addWidget(self.page)
+        row.addStretch()
+        self.install = QPushButton("Download & install verified update")
+        self.install.setObjectName("primary")
+        self.install.clicked.connect(self._download)
+        self.later = QPushButton("Later")
+        self.later.clicked.connect(self.reject)
+        row.addWidget(self.install)
+        row.addWidget(self.later)
+        layout.addLayout(row)
+        self._download_thread = None
+        self._download_worker = None
+        self._downloaded = ""
+        if not getattr(sys, "frozen", False) or sys.platform != "win32":
+            self.install.setEnabled(False)
+            self.status.setText("Verified in-app installation is available in the portable Windows executable.")
+        elif getattr(parent, "worker", None):
+            self.install.setEnabled(False)
+            self.status.setText("Pause or finish the current conversion before installing an update.")
+
+    def _download(self):
+        self.install.setEnabled(False)
+        self.page.setEnabled(False)
+        self.later.setEnabled(False)
+        self.status.setText("Downloading update and verifying its SHA-256 checksum…")
+        self.progress.setRange(0, 0)
+        self.progress.show()
+        thread = QThread(self)
+        worker = UpdateDownloadWorker(self.release)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self._download_done)
+        worker.done.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        self._download_thread, self._download_worker = thread, worker
+        thread.start()
+
+    def _download_done(self, path: str, digest: str, error: str):
+        self.progress.hide()
+        if error:
+            self.status.setText("Update was not installed: " + error)
+            self.install.setEnabled(True)
+            self.page.setEnabled(True)
+            self.later.setEnabled(True)
+            return
+        try:
+            _launch_update_helper(path, digest, os.path.abspath(sys.executable), os.getpid())
+        except Exception as e:  # noqa: BLE001
+            try:
+                os.remove(path)
+            except OSError:
+                pass
+            self.status.setText("Update verified, but Windows could not start the installer: " + str(e))
+            self.install.setEnabled(True)
+            self.page.setEnabled(True)
+            self.later.setEnabled(True)
+            return
+        self.status.setText("Update verified. fPKG2Zar will restart with the new version.")
+        self.accept()
+        QApplication.quit()
+
+
+def _launch_update_helper(download: str, digest: str, target: str, parent_pid: int):
+    if sys.platform != "win32":
+        raise OSError("Automatic replacement is only supported on Windows.")
+    encoded = [base64.b64encode(s.encode("utf-8")).decode("ascii") for s in (download, target)]
+    source_b64, target_b64 = encoded
+    script = f'''$ErrorActionPreference = "Stop"
+$source = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("{source_b64}"))
+$target = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String("{target_b64}"))
+$expected = "{digest}"
+$parent = {int(parent_pid)}
+while (Get-Process -Id $parent -ErrorAction SilentlyContinue) {{ Start-Sleep -Milliseconds 400 }}
+$actual = (Get-FileHash -LiteralPath $source -Algorithm SHA256).Hash.ToLowerInvariant()
+if ($actual -ne $expected) {{ Remove-Item -LiteralPath $source -Force; Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force; exit 3 }}
+$done = $false
+for ($i = 0; $i -lt 40; $i++) {{
+  try {{ Move-Item -LiteralPath $source -Destination $target -Force; $done = $true; break }}
+  catch {{ Start-Sleep -Milliseconds 500 }}
+}}
+if (-not $done) {{ Remove-Item -LiteralPath $source -Force; Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force; exit 4 }}
+Start-Process -FilePath $target
+Remove-Item -LiteralPath $MyInvocation.MyCommand.Path -Force
+'''
+    fd, helper = tempfile.mkstemp(prefix="fpkg2zar-update-", suffix=".ps1")
+    with os.fdopen(fd, "w", encoding="utf-8-sig", newline="\r\n") as f:
+        f.write(script)
+    windir = os.environ.get("WINDIR", r"C:\Windows")
+    powershell = os.path.join(windir, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+    if not os.path.isfile(powershell):
+        powershell = "powershell.exe"
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    try:
+        subprocess.Popen([powershell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", helper],
+                         close_fds=True, creationflags=flags, cwd=tempfile.gettempdir())
+    except BaseException:
+        os.remove(helper)
+        raise
 
 APP_NAME = "fPKG2Zar"
 
@@ -97,6 +274,12 @@ QProgressBar::chunk { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0
 QSlider::groove:horizontal { height: 4px; background: #1d3157; border-radius: 2px; }
 QSlider::sub-page:horizontal { background: #0070d1; border-radius: 2px; }
 QSlider::handle:horizontal { background: #ffffff; width: 16px; margin: -6px 0; border-radius: 8px; }
+QSlider#compressionSlider::groove:horizontal { height: 6px; background: #122440; border: 1px solid #24406e; border-radius: 3px; }
+QSlider#compressionSlider::sub-page:horizontal { background: qlineargradient(x1:0, y1:0, x2:1, y2:0, stop:0 #0070d1, stop:1 #28baff); border-radius: 3px; }
+QSlider#compressionSlider::handle:horizontal { background: #eaf8ff; border: 2px solid #55bdff; width: 18px; height: 18px; margin: -7px 0; border-radius: 11px; }
+QSlider#compressionSlider::handle:horizontal:hover { background: #ffffff; border: 2px solid #9be2ff; }
+QSpinBox#compressionLevel { background: #0a1427; border: 1px solid #2b5e9b; border-radius: 8px; padding: 4px 7px; min-height: 26px; }
+QSpinBox#compressionLevel:focus { border: 1px solid #55bdff; }
 
 QScrollBar:vertical { background: transparent; width: 10px; margin: 2px; }
 QScrollBar::handle:vertical { background: #24406e; border-radius: 4px; min-height: 24px; }
@@ -144,6 +327,23 @@ def fmt_eta(sec: float) -> str:
     return f"{h}:{m:02d}:{s:02d}" if h else f"{m:02d}:{s:02d}"
 
 
+def format_firmware_version(value) -> str:
+    """Turn PS5 param.json's 64-bit hex firmware field into major.minor."""
+    raw = str(value or "").strip()
+    if not raw:
+        return "Not provided in package metadata"
+    try:
+        number = int(raw, 16) if raw.lower().startswith("0x") else None
+        if number is not None:
+            major = (number >> 56) & 0xFF
+            minor = (number >> 48) & 0xFF
+            if major or minor:
+                return f"{major}.{minor:02X}"
+    except ValueError:
+        pass
+    return raw
+
+
 class Job:
     def __init__(self, path: str):
         self.path = path
@@ -179,6 +379,112 @@ class InspectWorker(QObject):
             self.done.emit(self.job, None, str(e))
 
 
+class PackageDetailsDialog(QDialog):
+    """Detailed package summary with embedded artwork and metadata."""
+    def __init__(self, parent, job: Job):
+        super().__init__(parent)
+        info = job.info or {}
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setMinimumSize(620, 470)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        panel = QWidget(self)
+        panel.setObjectName("dialogroot")
+        layout.addWidget(panel)
+        shell = QVBoxLayout(panel)
+        shell.setContentsMargins(12, 6, 12, 12)
+        header = QHBoxLayout()
+        caption = QLabel(f"Package details — {html.escape(os.path.basename(job.path))}")
+        caption.setObjectName("dlgtitle")
+        header.addWidget(caption)
+        header.addStretch()
+        close_title = QPushButton("×")
+        close_title.setObjectName("winclose")
+        close_title.setFixedSize(40, 28)
+        close_title.clicked.connect(self.reject)
+        header.addWidget(close_title)
+        shell.addLayout(header)
+        top = QHBoxLayout()
+        art = QLabel("No cover art\navailable")
+        art.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        art.setFixedSize(190, 250)
+        art.setStyleSheet("background:#0a1427;border:1px solid #1d3157;border-radius:8px;color:#8fa2c0")
+        payload = info.get("cover_art", b"")
+        if isinstance(payload, (bytes, bytearray)) and payload:
+            try:
+                if payload[:4] == b"DDS ":
+                    art.setText("DDS artwork\n(preview unavailable)")
+                elif len(payload) <= 32 * 1024 * 1024:
+                    reader = QImageReader()
+                    reader.setDecideFormatFromContent(True)
+                    from PyQt6.QtCore import QBuffer, QByteArray, QIODevice
+                    image_buffer = QBuffer()
+                    image_buffer.setData(QByteArray(bytes(payload)))
+                    image_buffer.open(QIODevice.OpenModeFlag.ReadOnly)
+                    reader.setDevice(image_buffer)
+                    size = reader.size()
+                    if size.isValid() and size.width() <= 8192 and size.height() <= 8192 and size.width() * size.height() <= 32_000_000:
+                        pixmap = QPixmap.fromImageReader(reader)
+                    else:
+                        pixmap = QPixmap()
+                    if not pixmap.isNull():
+                        art.setPixmap(pixmap.scaled(180, 240, Qt.AspectRatioMode.KeepAspectRatio,
+                                                    Qt.TransformationMode.SmoothTransformation))
+                        art.setText("")
+            except (RuntimeError, ValueError):
+                pass
+        top.addWidget(art)
+        summary = QVBoxLayout()
+        title = QLabel(info.get("title") or "Unknown title")
+        title.setStyleSheet("font-size:18pt;font-weight:700;color:#fff")
+        title.setWordWrap(True)
+        summary.addWidget(title)
+        fields = [
+            ("Title ID", info.get("title_id")),
+            ("Content ID", info.get("content_id")),
+            ("Package version", info.get("package_version") or "Unknown"),
+            ("Compatibility", "Supported" if info.get("compatibility", {}).get("supported") else "Check report"),
+            ("Original declared firmware", format_firmware_version(info.get("metadata", {}).get("requiredSystemSoftwareVersion"))),
+            ("Modified / backport minimum", format_firmware_version(info.get("metadata", {}).get("backportTargetFirmware"))),
+            ("Executable SDK evidence", ", ".join(sorted({f"{entry['version']} ({entry['file']})" for entry in info.get("executable_sdks", [])})) or "No readable SCE SDK values found"),
+            ("Package size", human(info.get("pkg_size", 0))),
+            ("Unpacked size", human(info.get("total", 0))),
+            ("Files", str(len(info.get("files", [])) + len(info.get("cnt_files", [])))),
+            ("Directories", str(len(info.get("dirs", [])))),
+        ]
+        for label, value in fields:
+            line = QLabel(f"<b>{html.escape(str(label))}:</b> {html.escape(str(value or 'Unknown'))}")
+            line.setTextFormat(Qt.TextFormat.RichText)
+            line.setWordWrap(True)
+            summary.addWidget(line)
+        summary.addStretch()
+        top.addLayout(summary, 1)
+        shell.addLayout(top)
+        metadata = QTextBrowser()
+        metadata.setOpenExternalLinks(False)
+        meta = info.get("metadata", {})
+        rows = "".join(f"<tr><td><b>{html.escape(str(key))}</b></td><td>{html.escape(str(value))}</td></tr>"
+                       for key, value in list(meta.items())[:250]) if isinstance(meta, dict) else ""
+        embedded = "".join(f"<li>{html.escape(str(name))} ({human(size)})</li>"
+                           for name, size in info.get("cnt_files", [])[:250])
+        largest = sorted(info.get("files", []), key=lambda item: item[1], reverse=True)[:10]
+        largest_html = "".join(f"<li>{html.escape(str(name))} — {human(size)}</li>" for name, size in largest)
+        metadata.setHtml(f"<h3>Package metadata</h3><table>{rows}</table>"
+                         f"<h3>Compatibility check</h3><p>{html.escape('; '.join(info.get('compatibility', {}).get('structures', [])))}</p>"
+                         f"<ul>{''.join(f'<li>{html.escape(str(w))}</li>' for w in info.get('compatibility', {}).get('warnings', []))}</ul>"
+                         f"<h3>Largest files</h3><ul>{largest_html}</ul>"
+                         f"<h3>Embedded metadata files</h3><ul>{embedded}</ul>")
+        shell.addWidget(metadata, 1)
+        close = QPushButton("Close")
+        close.clicked.connect(self.accept)
+        shell.addWidget(close, 0, Qt.AlignmentFlag.AlignRight)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() < 42:
+            self.windowHandle().startSystemMove()
+        super().mousePressEvent(event)
+
+
 class ConvertWorker(QObject):
     progress = pyqtSignal(object)
     log = pyqtSignal(str)
@@ -191,6 +497,7 @@ class ConvertWorker(QObject):
         super().__init__()
         self.jobs, self.out_dir, self.opts = jobs, out_dir, opts
         self.cancel = threading.Event()
+        self.pause_requested = threading.Event()
 
     def run(self):
         for job in self.jobs:
@@ -221,7 +528,8 @@ class ConvertWorker(QObject):
                 try:
                     res = convert(job.path, job.output, self.opts,
                                   progress=lambda p: self.progress.emit(_snapshot(p)),
-                                  log=log, cancel=self.cancel, on_file=on_file)
+                                  log=log, cancel=self.cancel, on_file=on_file,
+                                  pause=self.pause_requested)
                 finally:
                     flush()
                 msg = f"{human(res.output_bytes)}  ({res.output_bytes / res.input_bytes * 100:.1f}%)" if res.input_bytes else "done"
@@ -230,6 +538,9 @@ class ConvertWorker(QObject):
                 self.job_finished.emit(job, True, msg)
             except Cancelled:
                 self.job_finished.emit(job, False, "Cancelled")
+                break
+            except Paused:
+                self.job_finished.emit(job, False, "Paused — re-add the package and click Convert to resume")
                 break
             except Exception as e:  # noqa: BLE001
                 self.log.emit("ERROR: " + str(e))
@@ -367,7 +678,9 @@ HELP_HTML = f"""
 <li>Pick a <b>Save to</b> folder. It can be on any drive.</li>
 <li>Choose a compression level (15 is the default) and click <b>Convert</b>.</li>
 </ol>
-<p>The .zar is written as <i>name.zar.partial</i> and renamed when it finishes. Cancelling deletes the partial file.</p>
+<p>The .zar is written as <i>name.zar.partial</i> and renamed when it finishes. <b>Cancel</b> discards the partial file.
+Use <b>Pause</b>, or close the app and choose Pause, to save a checkpoint. Re-add the same package and click Convert
+to resume; the app validates the package, settings, and partial archive checksum first.</p>
 
 <h3 style="color:#ffffff">How it works</h3>
 <p>A PS5 fPKG holds a compressed game image inside a plain container. {APP_NAME} reads the package from start to end,
@@ -390,6 +703,9 @@ for the .zar, not 150 GB or more for an extracted folder.</p>
 <ul>
 <li><b>Verify</b> reads the finished .zar back and checks every file. It takes about as long again.</li>
 <li><b>Include sce_sys metadata</b> adds the package's icons and info files.</li>
+<li><b>Pause</b> checkpoints a conversion. Re-add the input package after reopening the app and click Convert to resume.</li>
+<li><b>Windows Explorer actions</b> are added or removed from About. Right-click a .pkg to inspect it, convert with defaults, or use the last conversion settings.</li>
+<li><b>Updates</b> are checked from GitHub Releases at startup. Release notes are shown, and an update is installed only after its SHA-256 matches the published checksum.</li>
 <li><b>Fix AstroHybrid .zar loading</b> is a temporary option. It swaps four Microsoft DLLs in your AstroHybrid
 folder for the versions its config expects (its issue #272), backs up the originals and restores them when
 unticked. It will be removed once AstroHybrid fixes the bug.</li>
@@ -449,6 +765,13 @@ class AboutDialog(QDialog):
 
         row = QHBoxLayout()
         row.setContentsMargins(0, 8, 8, 0)
+        explorer_button = QPushButton("Remove Explorer actions" if explorer.is_installed() else "Add Explorer actions")
+        explorer_button.clicked.connect(lambda: self._toggle_explorer(parent, explorer_button))
+        explorer_button.setEnabled(sys.platform == "win32")
+        row.addWidget(explorer_button)
+        updates_button = QPushButton("Check for updates")
+        updates_button.clicked.connect(lambda: self._check_updates(parent))
+        row.addWidget(updates_button)
         row.addStretch()
         ok = QPushButton("Close")
         ok.setObjectName("primary")
@@ -456,6 +779,24 @@ class AboutDialog(QDialog):
         ok.clicked.connect(self.accept)
         row.addWidget(ok)
         v.addLayout(row)
+
+    def _toggle_explorer(self, parent, button):
+        try:
+            if explorer.is_installed():
+                if not ask_yes_no(self, "Remove fPKG2Zar actions from the current Windows user's .pkg right-click menu?"):
+                    return
+                explorer.uninstall()
+                show_info(self, "Explorer actions removed.")
+            else:
+                explorer.install()
+                show_info(self, "Explorer actions added to the current Windows user's .pkg right-click menu.")
+            button.setText("Remove Explorer actions" if explorer.is_installed() else "Add Explorer actions")
+        except Exception as e:  # noqa: BLE001
+            show_warning(self, f"Could not update Explorer integration:\n{e}")
+
+    def _check_updates(self, parent):
+        self.accept()
+        QTimer.singleShot(150, lambda: parent._check_updates(force=True))
 
     @staticmethod
     def _text_tab(html: str) -> QWidget:
@@ -523,8 +864,70 @@ class AboutDialog(QDialog):
         super().mousePressEvent(e)
 
 
-# Qt's own file picker instead of the Windows one, so it follows the theme.
-FILE_DIALOG_OPTS = QFileDialog.Option.DontUseNativeDialog
+# Embed the non-native picker in our own dialog so Windows cannot draw its
+# separate system title bar. The QFileDialog remains an ordinary child widget.
+class ThemedFilePicker(QDialog):
+    def __init__(self, parent, title, directory="", file_filter="", folders=False):
+        super().__init__(parent)
+        self.setWindowFlags(Qt.WindowType.Dialog | Qt.WindowType.FramelessWindowHint)
+        self.setModal(True)
+        self.setMinimumSize(780, 500)
+        outer = QVBoxLayout(self)
+        outer.setContentsMargins(0, 0, 0, 0)
+        panel = QWidget(self)
+        panel.setObjectName("dialogroot")
+        outer.addWidget(panel)
+        layout = QVBoxLayout(panel)
+        layout.setContentsMargins(8, 4, 8, 8)
+        header = QHBoxLayout()
+        caption = QLabel(title)
+        caption.setObjectName("dlgtitle")
+        header.addWidget(caption)
+        header.addStretch()
+        close = QPushButton("×")
+        close.setObjectName("winclose")
+        close.setFixedSize(40, 28)
+        close.clicked.connect(self.reject)
+        header.addWidget(close)
+        layout.addLayout(header)
+        self.picker = QFileDialog(panel, title, directory, file_filter)
+        self.picker.setOption(QFileDialog.Option.DontUseNativeDialog, True)
+        self.picker.setWindowFlags(Qt.WindowType.Widget)
+        self.picker.setWindowTitle("")
+        drives = [QUrl.fromLocalFile(drive.absoluteFilePath()) for drive in QDir.drives()]
+        self.picker.setSidebarUrls(drives)
+        # QFileDialog's places list is the first pane in its internal splitter.
+        # Give drive labels enough room at startup and preserve user resizing.
+        for splitter in self.picker.findChildren(QSplitter):
+            if splitter.count() >= 2:
+                splitter.setChildrenCollapsible(False)
+                splitter.setHandleWidth(7)
+                splitter.setStretchFactor(0, 0)
+                splitter.setStretchFactor(1, 1)
+                QTimer.singleShot(0, lambda split=splitter: split.setSizes(
+                    [250, max(400, split.width() - 257)]))
+                break
+        self.picker.setFileMode(QFileDialog.FileMode.Directory if folders else QFileDialog.FileMode.ExistingFiles)
+        if folders:
+            self.picker.setOption(QFileDialog.Option.ShowDirsOnly, True)
+        layout.addWidget(self.picker, 1)
+        self.picker.accepted.connect(self.accept)
+        self.picker.rejected.connect(self.reject)
+
+    def mousePressEvent(self, event):
+        if event.button() == Qt.MouseButton.LeftButton and event.position().y() < 42:
+            self.windowHandle().startSystemMove()
+        super().mousePressEvent(event)
+
+
+def choose_packages(parent):
+    dialog = ThemedFilePicker(parent, "Choose PS5 packages", "", "PS5 packages (*.pkg);;All files (*)")
+    return (dialog.picker.selectedFiles(), dialog.picker.selectedNameFilter()) if dialog.exec() else ([], "")
+
+
+def choose_folder(parent, title, directory=""):
+    dialog = ThemedFilePicker(parent, title, directory, folders=True)
+    return dialog.picker.selectedFiles()[0] if dialog.exec() and dialog.picker.selectedFiles() else ""
 
 
 class TitleBar(QWidget):
@@ -592,8 +995,13 @@ class TitleBar(QWidget):
 
 
 class MainWindow(QMainWindow):
-    def __init__(self):
+    def __init__(self, startup_action: str = ""):
         super().__init__()
+        self.settings = QSettings("fPKG2Zar", "fPKG2Zar")
+        self.startup_action = startup_action
+        self._update_thread = None
+        self._update_worker = None
+        self._updates_checking = False
         self.setWindowTitle(f"{APP_NAME} — PS5 PKG to ZAR converter  v{__version__}")
         # The app draws its own title bar so it blends with the background
         # (Windows 10 cannot recolour the system one).
@@ -631,11 +1039,11 @@ class MainWindow(QMainWindow):
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
+        self.table.setToolTip("Double-click a package for cover art and detailed metadata.")
+        self.table.cellDoubleClicked.connect(self._show_package_details)
         self.table.setMinimumHeight(84)
-        self.table.setMaximumHeight(130)  # ~3 rows visible, scrolls for more
+        self.table.setMaximumHeight(178)  # ~4-5 rows visible, scrolls for more
         ql.addWidget(self.table)
-        hint = QLabel("Drop .pkg files here, or use Add.")
-        hint.setObjectName("subtitle")
         row = QHBoxLayout()
         self.btn_add = QPushButton("Add PKG…")
         self.btn_remove = QPushButton("Remove")
@@ -647,7 +1055,6 @@ class MainWindow(QMainWindow):
         row.addWidget(self.btn_remove)
         row.addWidget(self.btn_clear)
         row.addStretch()
-        row.addWidget(hint)
         ql.addLayout(row)
 
         # output + options
@@ -658,6 +1065,8 @@ class MainWindow(QMainWindow):
         self.out_edit = QLineEdit()
         self.out_edit.setPlaceholderText("Same folder as each package")
         self.out_edit.textChanged.connect(self.update_free)
+        if startup_action not in ("--explorer-convert", "--explorer-convert-last"):
+            self.out_edit.setText(self.settings.value("last/output", "", str))
         g.addWidget(self.out_edit, 0, 1, 1, 3)
         b = QPushButton("Browse…")
         b.clicked.connect(self.pick_out)
@@ -666,8 +1075,21 @@ class MainWindow(QMainWindow):
 
         g.addWidget(QLabel("Compression"), 2, 0)
         self.level = QSlider(Qt.Orientation.Horizontal)
+        self.level.setObjectName("compressionSlider")
+        self.level.setMinimumHeight(38)
         self.level.setRange(1, 22)
         self.level.setValue(15)
+        self.level.setMinimumWidth(150)
+        self.level.setToolTip("Compression level: 1 (fastest) to 22 (smallest, slowest)")
+        self.level_input = QSpinBox()
+        self.level_input.setObjectName("compressionLevel")
+        self.level_input.setRange(1, 22)
+        self.level_input.setValue(15)
+        self.level_input.setFixedWidth(76)
+        self.level_input.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.level_input.setToolTip("Type a zstd compression level from 1 to 22")
+        self.level.valueChanged.connect(self.level_input.setValue)
+        self.level_input.valueChanged.connect(self.level.setValue)
         self.level_label = QLabel()
         self.level.valueChanged.connect(self._level_text)
         self.est_label = QLabel("Estimated .zar size appears here once a package is added.")
@@ -680,7 +1102,12 @@ class MainWindow(QMainWindow):
         self._est.ready.connect(self._estimate_ready)
         self._level_text(self.level.value())
         g.addWidget(self.level, 2, 1, 1, 2)
-        g.addWidget(self.level_label, 2, 3, 1, 2)
+        g.addWidget(self.level_input, 2, 3)
+        self.level_label.setMinimumWidth(64)
+        self.level_label.setMaximumWidth(78)
+        self.level_label.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.level_label.setToolTip("Compression level recommendation")
+        g.addWidget(self.level_label, 2, 4)
         g.addWidget(self.est_label, 3, 1, 1, 4)
 
         g.addWidget(QLabel("Threads"), 4, 0)
@@ -696,7 +1123,6 @@ class MainWindow(QMainWindow):
         g.addWidget(self.chk_verify, 5, 1, 1, 4)
         g.addWidget(self.chk_meta, 6, 1, 1, 4)
         # --- TEMPORARY: AstroHybrid .zar fix (remove when AstroHybrid fixes issue #272/#283) ---
-        self.settings = QSettings("fPKG2Zar", "fPKG2Zar")
         self.chk_ahfix = QCheckBox("Fix AstroHybrid .zar loading (community fix for its issue #272)")
         self.chk_ahfix.setToolTip("Replaces 4 Microsoft DLLs in your AstroHybrid folder with the versions its config expects.\n"
                                   "Originals are backed up; untick to restore them.")
@@ -707,6 +1133,7 @@ class MainWindow(QMainWindow):
         self._fix.done.connect(self._ahfix_done)
         g.addWidget(self.chk_ahfix, 7, 1, 1, 4)
         # --- end TEMPORARY ---
+        g.setColumnStretch(1, 1)
         g.setColumnStretch(2, 1)
 
         # progress
@@ -749,12 +1176,16 @@ class MainWindow(QMainWindow):
         self.btn_cancel.setObjectName("danger")
         self.btn_cancel.setEnabled(False)
         self.btn_cancel.clicked.connect(self.cancel)
+        self.btn_pause = QPushButton("Pause")
+        self.btn_pause.setEnabled(False)
+        self.btn_pause.clicked.connect(self.pause)
         self.btn_start = QPushButton("Convert")
         self.btn_start.setObjectName("primary")
         self.btn_start.clicked.connect(self.start)
         actions.addWidget(self.btn_open)
         actions.addStretch()
         actions.addWidget(self.btn_cancel)
+        actions.addWidget(self.btn_pause)
         actions.addWidget(self.btn_start)
 
         self.logv = QPlainTextEdit()
@@ -797,9 +1228,55 @@ class MainWindow(QMainWindow):
 
         self.log(f"{APP_NAME} {__version__} ready. {os.cpu_count()} CPU threads available.")
         self._check_runtime()
+        if startup_action == "--explorer-convert-last":
+            self.level.setValue(self.settings.value("last/level", 15, int))
+            self.threads.setValue(self.settings.value("last/threads", os.cpu_count() or 4, int))
+            self.out_edit.setText(self.settings.value("last/output", "", str))
+            self.chk_verify.setChecked(self.settings.value("last/verify", False, bool))
+            self.chk_meta.setChecked(self.settings.value("last/meta", True, bool))
+            self.chk_over.setChecked(self.settings.value("last/overwrite", False, bool))
         if self.chk_ahfix.isChecked():  # TEMPORARY: re-apply after AstroHybrid updates
             QTimer.singleShot(500, lambda: self._ahfix_run(quiet=True))
         self.update_free()
+        QTimer.singleShot(1600, self._check_updates)
+
+    def _check_updates(self, force: bool = False):
+        if self._updates_checking:
+            return
+        self._updates_checking = True
+        thread = QThread(self)
+        worker = UpdateCheckWorker(__version__, force)
+        worker.moveToThread(thread)
+        thread.started.connect(worker.run)
+        worker.done.connect(self._update_check_done)
+        worker.done.connect(thread.quit)
+        thread.finished.connect(worker.deleteLater)
+        thread.finished.connect(lambda: self._update_thread_done(thread))
+        self._update_thread, self._update_worker = thread, worker
+        thread.start()
+
+    def _update_thread_done(self, thread):
+        if self._update_thread is thread:
+            self._update_thread = None
+            self._update_worker = None
+        self._updates_checking = False
+
+    def _update_check_done(self, release, error: str, force: bool):
+        if error:
+            if force:
+                show_warning(self, "Could not check GitHub Releases:\n" + error)
+            else:
+                self.log("Update check unavailable: " + error)
+            return
+        if not release:
+            if force:
+                show_info(self, f"You’re using the latest release, fPKG2Zar {__version__}.")
+            return
+        previous = self.settings.value("updates/notified", "", str)
+        if not force and previous == release["tag"]:
+            return
+        self.settings.setValue("updates/notified", release["tag"])
+        UpdateDialog(self, release).exec()
 
     # -- helpers ---------------------------------------------------------------
     def _fit_to_screen(self, want_w: int, want_h: int):
@@ -837,7 +1314,8 @@ class MainWindow(QMainWindow):
             hint = "smallest for the time (recommended)"
         else:
             hint = "very slow, barely smaller"
-        self.level_label.setText(f"zstd {v} — {hint}")
+        self.level_label.setText(f"zstd {v}")
+        self.level_label.setToolTip(f"zstd {v} — {hint}")
 
     # -- TEMPORARY: AstroHybrid .zar fix ----------------------------------------
     def _ahfix_toggled(self, on: bool):
@@ -849,8 +1327,7 @@ class MainWindow(QMainWindow):
                                   "\u2022 backs up AstroHybrid's original DLLs and swaps these in\n"
                                   "\u2022 checks again each time fPKG2Zar starts, in case an AstroHybrid update undid it\n\n"
                                   "Untick it any time to restore the originals. Click OK, then pick your AstroHybrid folder.")
-            folder = QFileDialog.getExistingDirectory(self, "Choose your AstroHybrid folder", self._ah_folder or "",
-                                                      options=FILE_DIALOG_OPTS | QFileDialog.Option.ShowDirsOnly)
+            folder = choose_folder(self, "Choose your AstroHybrid folder", self._ah_folder or "")
             if folder and not astrohybrid_fix.looks_like_astrohybrid(folder):
                 if not ask_yes_no(self, f"{folder} doesn't contain AstroHybrid.exe. Use it anyway?"):
                     folder = ""
@@ -947,7 +1424,7 @@ class MainWindow(QMainWindow):
         self.add_files(files)
 
     def add_dialog(self):
-        files, _ = QFileDialog.getOpenFileNames(self, "Choose PS5 packages", "", "PS5 packages (*.pkg);;All files (*)", options=FILE_DIALOG_OPTS)
+        files, _ = choose_packages(self)
         self.add_files(files)
 
     def add_files(self, files):
@@ -985,6 +1462,21 @@ class MainWindow(QMainWindow):
     def _row(self, job: Job) -> int:
         return self.jobs.index(job) if job in self.jobs else -1
 
+    def _show_package_details(self, row: int, _column: int):
+        if 0 <= row < len(self.jobs):
+            job = self.jobs[row]
+            if job.info:
+                try:
+                    PackageDetailsDialog(self, job).exec()
+                except Exception as e:  # noqa: BLE001
+                    details = traceback.format_exc()
+                    self.log(f"Could not open package details for {os.path.basename(job.path)}: {details}")
+                    show_warning(self, f"Could not open package details:\n{e}")
+            elif job.error:
+                show_warning(self, job.error)
+            else:
+                show_info(self, "Package inspection is still in progress.")
+
     def _set(self, job, col, text, color=None):
         r = self._row(job)
         if r < 0:
@@ -1003,7 +1495,13 @@ class MainWindow(QMainWindow):
             self._set(job, COL_GAME, "—")
             self._set(job, COL_EST, "—")
             self._set(job, COL_STATUS, job.status, "#ff6b81")
+            status_row = self._row(job)
+            if status_row >= 0 and self.table.item(status_row, COL_STATUS):
+                self.table.item(status_row, COL_STATUS).setToolTip("Compatibility check failed: " + err)
             self.log(f"{os.path.basename(job.path)}: {err}")
+            if self.startup_action:
+                self.startup_action = ""
+                QTimer.singleShot(0, lambda message=err: show_warning(self, "This package cannot be processed:\n" + message))
             return
         job.info = info
         name = info["title"] or info["content_id"] or os.path.basename(job.path)
@@ -1013,9 +1511,22 @@ class MainWindow(QMainWindow):
         b = info["blocks"]
         job.status = f"Ready — {len(info['files']) + len(info['cnt_files'])} files, {human(info['total'])} unpacked"
         self._set(job, COL_STATUS, job.status, "#5fd3a5")
+        compatibility = info.get("compatibility", {})
+        status_row = self._row(job)
+        if status_row >= 0 and self.table.item(status_row, COL_STATUS):
+            details = "\n".join(compatibility.get("structures", []))
+            warnings = compatibility.get("warnings", [])
+            if warnings:
+                details += "\n\nWarnings:\n" + "\n".join(warnings)
+            self.table.item(status_row, COL_STATUS).setToolTip("Compatibility check passed\n" + details)
         self._start_estimate(job)
         self.log(f"{os.path.basename(job.path)}: {info['content_id']}  {info['title']}  "
                  f"{human(info['total'])} in {len(info['files'])} files  (blocks: {b['kraken']} Kraken, {b['stored']} stored, {b['sparse']} sparse)")
+        action, self.startup_action = self.startup_action, ""
+        if action == "--explorer-inspect":
+            QTimer.singleShot(100, lambda r=self._row(job): self._show_package_details(r, COL_GAME))
+        elif action in ("--explorer-convert", "--explorer-convert-last"):
+            QTimer.singleShot(100, self.start)
 
     # -- size estimates ------------------------------------------------------
     def _start_estimate(self, job: Job):
@@ -1096,7 +1607,7 @@ class MainWindow(QMainWindow):
         self.update_free()
 
     def pick_out(self):
-        d = QFileDialog.getExistingDirectory(self, "Save .zar archives to", self.out_edit.text() or "", options=FILE_DIALOG_OPTS | QFileDialog.Option.ShowDirsOnly)
+        d = choose_folder(self, "Save .zar archives to", self.out_edit.text() or "")
         if d:
             self.out_edit.setText(os.path.normpath(d))
 
@@ -1127,11 +1638,26 @@ class MainWindow(QMainWindow):
         existing = []
         for j in todo:
             j.output = self._output_for(j)
+            checkpoint = j.output + ".partial.resume"
+            partial = j.output + ".partial"
+            if os.path.isfile(checkpoint):
+                if not ask_yes_no(self, f"A paused conversion was found for {os.path.basename(j.path)}. Resume it after validating the package and partial archive?"):
+                    for path in (checkpoint, partial):
+                        try:
+                            os.remove(path)
+                        except OSError:
+                            pass
             if os.path.exists(j.output):
                 existing.append(j.output)
         if existing and not self.chk_over.isChecked():
             show_warning(self, "These archives already exist (tick Overwrite to replace them):\n\n" + "\n".join(existing))
             return
+        self.settings.setValue("last/level", self.level.value())
+        self.settings.setValue("last/threads", self.threads.value())
+        self.settings.setValue("last/output", out_dir)
+        self.settings.setValue("last/verify", self.chk_verify.isChecked())
+        self.settings.setValue("last/meta", self.chk_meta.isChecked())
+        self.settings.setValue("last/overwrite", self.chk_over.isChecked())
         opts = Options(level=self.level.value(), threads=self.threads.value(), include_sce_sys_meta=self.chk_meta.isChecked(),
                        verify=self.chk_verify.isChecked(), overwrite=self.chk_over.isChecked())
         self.worker = ConvertWorker(todo, out_dir, opts)
@@ -1152,6 +1678,7 @@ class MainWindow(QMainWindow):
     def _busy(self, busy: bool):
         self.btn_start.setEnabled(not busy)
         self.btn_cancel.setEnabled(busy)
+        self.btn_pause.setEnabled(busy)
         for b in (self.btn_add, self.btn_remove, self.btn_clear):
             b.setEnabled(not busy)
 
@@ -1160,6 +1687,13 @@ class MainWindow(QMainWindow):
             self.worker.cancel.set()
             self.btn_cancel.setEnabled(False)
             self.log("Cancelling…")
+
+    def pause(self):
+        if self.worker:
+            self.worker.pause_requested.set()
+            self.btn_pause.setEnabled(False)
+            self.btn_pause.setText("Pausing…")
+            self.log("Pause requested; saving a safe restart point…")
 
     def _job_started(self, job: Job):
         self._out_dir = os.path.dirname(job.output) or "."
@@ -1170,14 +1704,20 @@ class MainWindow(QMainWindow):
 
     def _job_finished(self, job: Job, ok: bool, msg: str):
         job.status = ("Done — " + msg) if ok else msg
-        self._set(job, COL_STATUS, job.status, "#5fd3a5" if ok else "#ff6b81")
+        color = "#5fd3a5" if ok else ("#ffd166" if msg.startswith("Paused") else "#ff6b81")
+        self._set(job, COL_STATUS, job.status, color)
 
     def _all_done(self):
         self._busy(False)
         self.worker = None
-        self.bar.setFormat("Finished")
+        paused = any(job.status.startswith("Paused") for job in self.jobs)
+        self.bar.setFormat("Paused — safe to close" if paused else "Finished")
         self.cur_label.setText("")
         self.s_eta.set("—")
+        self.btn_pause.setText("Pause")
+        if getattr(self, "_close_after_pause", False):
+            self._close_after_pause = False
+            QTimer.singleShot(0, self.close)
 
     def _progress(self, p: dict):
         frac = p["done"] / p["total"] if p["total"] else 0
@@ -1252,12 +1792,13 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, e):
         if self.worker:
-            if not ask_yes_no(self, "A conversion is running. Cancel it and quit?"):
+            if not ask_yes_no(self, "Pause the conversion at the next safe point and quit? You can resume it after reopening fPKG2Zar."):
                 e.ignore()
                 return
-            self.worker.cancel.set()
-            self._run_thread.quit()
-            self._run_thread.wait(15000)
+            e.ignore()
+            self._close_after_pause = True
+            self.pause()
+            return
         e.accept()
 
 
@@ -1275,10 +1816,15 @@ def main():
         app.setWindowIcon(QIcon(icon))
     app.setStyle("Fusion")
     app.setStyleSheet(stylesheet())
-    w = MainWindow()
-    if len(sys.argv) > 1:
-        w.add_files([a for a in sys.argv[1:] if os.path.isfile(a)])
+    args = sys.argv[1:]
+    actions = {"--explorer-inspect", "--explorer-convert", "--explorer-convert-last"}
+    startup_action = args[0] if args and args[0] in actions else ""
+    paths = args[1:] if startup_action else args
+    package_paths = [os.path.abspath(a) for a in paths if os.path.isfile(a) and a.lower().endswith(".pkg")]
+    w = MainWindow(startup_action=startup_action)
     w.show()
+    if package_paths:
+        w.add_files(package_paths)
     sys.exit(app.exec())
 
 

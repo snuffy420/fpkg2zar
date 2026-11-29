@@ -16,6 +16,7 @@ output is identical to a single-threaded build.
 from __future__ import annotations
 
 import hashlib
+import base64
 import os
 import struct
 import threading
@@ -128,6 +129,13 @@ class ZArchiveWriter:
         n.offset, n.size = offset, size
         self._current = None
 
+    def restore_file(self, path: str, offset: int, size: int) -> None:
+        """Rebuilds an already-written file node while resuming a partial archive."""
+        n = self._new_file_node(path)
+        n.offset, n.size = offset, size
+        self._input_offset = max(self._input_offset, offset + size)
+        self._current = None
+
     @property
     def input_offset(self) -> int:
         return self._input_offset
@@ -194,6 +202,79 @@ class ZArchiveWriter:
     @property
     def compressed_bytes(self) -> int:
         return self._written
+
+    def pause_checkpoint(self) -> dict:
+        """Flushes completed blocks and closes the stream without a ZAR footer."""
+        if self._current is None:
+            pass
+        while self._pending:
+            self._drain_one()
+        self._fh.flush()
+        os.fsync(self._fh.fileno())
+        state = {
+            "written": self._written,
+            "input_offset": self._input_offset,
+            "num_blocks": self._num_blocks,
+            "records": self._records,
+            "buffer": base64.b64encode(self._buf).decode("ascii"),
+            "data_sha256": self._sha.hexdigest(),
+        }
+        self._pool.shutdown(wait=True)
+        self._fh.close()
+        self._closed = True
+        return state
+
+    @classmethod
+    def resume_from_checkpoint(cls, path: str, level: int, threads: int, state: dict):
+        _require_zstd()
+        written = int(state["written"])
+        num_blocks = int(state["num_blocks"])
+        records = state["records"]
+        if written < 0 or num_blocks < 0 or not isinstance(records, list):
+            raise ValueError("The saved archive checkpoint contains invalid writer state.")
+        if len(records) != (num_blocks + ENTRIES_PER_OFFSETRECORD - 1) // ENTRIES_PER_OFFSETRECORD:
+            raise ValueError("The saved archive checkpoint has an inconsistent block index.")
+        fh = open(path, "r+b", buffering=0)
+        try:
+            if os.fstat(fh.fileno()).st_size != written:
+                raise ValueError("The partial ZAR size does not match its saved checkpoint.")
+            sha = hashlib.sha256()
+            fh.seek(0)
+            while True:
+                data = fh.read(8 << 20)
+                if not data:
+                    break
+                sha.update(data)
+            if sha.hexdigest() != state.get("data_sha256"):
+                raise ValueError("The partial ZAR checksum does not match its saved checkpoint.")
+            fh.seek(0, os.SEEK_END)
+            obj = cls.__new__(cls)
+            obj.path = path
+            obj.level = level
+            obj.threads = max(1, threads or (os.cpu_count() or 4))
+            obj._fh = fh
+            obj._sha = sha
+            obj._written = written
+            obj._last_sync = written
+            obj._root = _Node(b"", False)
+            obj._current = None
+            obj._input_offset = int(state["input_offset"])
+            obj._buf = bytearray(base64.b64decode(state.get("buffer", ""), validate=True))
+            if len(obj._buf) >= BLOCK:
+                raise ValueError("The saved partial ZAR block buffer is invalid.")
+            obj._records = [[int(r[0]), [int(s) for s in r[1]]] for r in records]
+            if any(len(r[1]) != ENTRIES_PER_OFFSETRECORD for r in obj._records):
+                raise ValueError("The saved partial ZAR offset table is invalid.")
+            obj._num_blocks = num_blocks
+            obj._pool = ThreadPoolExecutor(max_workers=obj.threads, thread_name_prefix="zstd")
+            obj._pending = deque()
+            obj._window = obj.threads * 4
+            obj._tls = threading.local()
+            obj._closed = False
+            return obj
+        except BaseException:
+            fh.close()
+            raise
 
     # -- finalize ------------------------------------------------------------
     def finalize(self) -> None:

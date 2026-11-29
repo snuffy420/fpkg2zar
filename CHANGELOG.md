@@ -7,6 +7,45 @@ Each addition bumps the version by one step: 0.0.1 … 0.0.9, then 0.1.0 (never 
 - [ ] Add more games to the README Benchmarks table as they're tested.
 - [ ] Remove the temporary AstroHybrid fix once AstroHybrid fixes its issues #272 and #283.
 
+## 0.2.8
+
+- Conversions can be paused safely and resumed after reopening the app. Resume validates the input package, conversion settings, saved file position, and partial ZAR checksum before continuing.
+
+## 0.2.7
+
+- Added optional per-user Windows Explorer actions for inspecting a `.pkg`, converting it with defaults, or converting with the last saved settings.
+
+## 0.2.6
+
+- Added automatic GitHub Releases checks, release notes, and checksum-verified portable updates. Updates are not installed if the published SHA-256 cannot be verified.
+
+## 0.2.5
+
+- Added a pre-conversion compatibility report for supported PS5 fPKG/PFS/NAPS structures and precise errors for known unsupported or malformed package layouts.
+
+## 0.2.4
+
+- The themed file picker now lists available drives in the left sidebar when it opens.
+
+## 0.2.3
+
+- File selection now opens in an app-themed frameless window with the Qt picker embedded inside, replacing the mismatched Windows title bar.
+
+## 0.2.2
+
+- Fixed a crash when opening the package picker by restoring Qt's supported file dialog entry points.
+
+## 0.2.1
+
+- File pickers and the package details window now use a frameless title bar that blends with the application's navy theme.
+- Package details show the required system firmware when `param.json` provides it, and clearly report when that metadata is absent.
+
+## 0.2.0
+
+- Double-click a queued package to open a detailed inspector with embedded cover art when available, title and package metadata, package/unpacked sizes, file and directory counts, largest files, and embedded metadata files.
+- The inspector previews common PNG artwork and identifies DDS artwork when the current image decoder cannot preview it.
+- `param.json` parsing now exposes package version and selected localized metadata for the inspector.
+
 ## 0.1.9
 
 - **Release files.** `tools\make_release.py` builds `releases\v<version>\` with the portable exe, a `fpkg2zar-v<version>-source.7z` of the repo files, and a `.sha256` checksum beside each. The README download table links them.

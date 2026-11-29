@@ -10,16 +10,19 @@ peak memory is a few hundred MiB regardless of game size.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import shutil
+import struct
 import threading
 import time
+import zlib
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from typing import Callable, Optional
 
-from .errors import Cancelled, Fpkg2ZarError
+from .errors import Cancelled, Fpkg2ZarError, Paused
 from .pkg import Package
 from .zarchive import ZArchiveReader, ZArchiveWriter
 
@@ -31,6 +34,7 @@ class Options:
     include_sce_sys_meta: bool = True  # add param.json, icons etc. from the CNT into sce_sys/
     verify: bool = False           # re-read the archive and compare every file
     overwrite: bool = False
+    resume: bool = True
     work_dir: str = ""             # where the in-progress .partial file goes ("" = next to the output)
     only: tuple = ()               # archive only paths at or under these prefixes (testing)
 
@@ -170,13 +174,97 @@ def plan(pkg: Package, opts: Options):
     return sorted(dirs, key=lambda d: (d.count("/"), d.lower())), files, cnt_files, warnings
 
 
+def _resume_identity(pkg_path: str, pkg: Package, files: list, cnt_files: list) -> dict:
+    """Cheaply fingerprints package identity and archive structure before resuming."""
+    st = os.stat(pkg_path)
+    size = st.st_size
+    sample_hash = hashlib.sha256()
+    sample_hash.update(struct.pack(">Q", size))
+    span = min(64 << 10, size)
+    with open(pkg_path, "rb", buffering=0) as f:
+        offsets = {0, max(0, size - span)}
+        offsets.update(max(0, min(size - span, (size - span) * i // 32)) for i in range(1, 32))
+        for off in sorted(offsets):
+            f.seek(off)
+            sample_hash.update(struct.pack(">Q", off))
+            sample_hash.update(f.read(span))
+    layout = hashlib.sha256()
+    layout.update(pkg.cnt.content_id.encode("utf-8", "replace"))
+    layout.update(struct.pack(">Q", pkg.inner.mount))
+    for item in files:
+        name = item.path.encode("utf-8", "replace")
+        layout.update(struct.pack(">I", len(name)))
+        layout.update(name)
+        layout.update(struct.pack(">QQ", item.logical, item.size))
+    for name, data in cnt_files:
+        encoded = name.encode("utf-8", "replace")
+        layout.update(struct.pack(">I", len(encoded)))
+        layout.update(encoded)
+        layout.update(hashlib.sha256(data).digest())
+    after = os.stat(pkg_path)
+    if (st.st_size, st.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+        raise Fpkg2ZarError("The input package changed while its resume information was being checked.")
+    return {
+        "size": st.st_size,
+        "mtime_ns": st.st_mtime_ns,
+        "sample_sha256": sample_hash.hexdigest(),
+        "layout_sha256": layout.hexdigest(),
+        "content_id": pkg.cnt.content_id,
+    }
+
+
+def _save_resume(path: str, state: dict) -> None:
+    raw = json.dumps(state, separators=(",", ":")).encode("utf-8")
+    packed = zlib.compress(raw, 3)
+    temp = path + ".tmp"
+    try:
+        with open(temp, "wb") as f:
+            f.write(packed)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(temp, path)
+    finally:
+        try:
+            os.remove(temp)
+        except OSError:
+            pass
+
+
+def _load_resume(path: str) -> dict:
+    if os.path.getsize(path) > 256 << 20:
+        raise Fpkg2ZarError("The resume checkpoint is larger than the supported limit.")
+    dec = zlib.decompressobj()
+    with open(path, "rb") as f:
+        raw = dec.decompress(f.read(), 512 << 20)
+    if dec.unconsumed_tail:
+        raise Fpkg2ZarError("The resume checkpoint expands beyond the supported limit.")
+    if not dec.eof:
+        raise Fpkg2ZarError("The resume checkpoint is truncated or invalid.")
+    raw += dec.flush()
+    return json.loads(raw.decode("utf-8"))
+
+
+def _hash_partial_pkg(pkg: Package, file, length: int, hasher) -> None:
+    pos, end = file.logical, file.logical + length
+    while pos < end:
+        index = pkg.inner.find_block(pos)
+        block = pkg.inner.blocks[index]
+        data = pkg.inner.decode_block(index)
+        within = pos - block.logical
+        take = min(block.uncomp - within, end - pos)
+        hasher.update(memoryview(data)[within:within + take])
+        pos += take
+
+
 def convert(pkg_path: str, out_path: str, opts: Optional[Options] = None, progress: Optional[ProgressFn] = None,
             log: Optional[LogFn] = None, cancel: Optional[threading.Event] = None,
-            on_file: Optional[Callable[[str, int, str], None]] = None) -> Result:
+            on_file: Optional[Callable[[str, int, str], None]] = None,
+            pause: Optional[threading.Event] = None) -> Result:
     """on_file(path, size, how) is called after each file is written; how is
     "added", "linked" (same bytes as an earlier file, stored once) or "metadata"."""
     opts = opts or Options()
     cancel = cancel or threading.Event()
+    pause = pause or threading.Event()
     log = log or (lambda s: None)
     progress = progress or (lambda p: None)
     on_file = on_file or (lambda path, size, how: None)
@@ -225,24 +313,126 @@ def convert(pkg_path: str, out_path: str, opts: Optional[Options] = None, progre
                 progress(prog)
 
         tmp_path = os.path.join(work_dir, os.path.basename(out_path) + ".partial")
-        if os.path.exists(tmp_path):
-            os.remove(tmp_path)
-        writer = ZArchiveWriter(tmp_path, level=opts.level, threads=threads)
-        hashes = {} if opts.verify else None
+        checkpoint_path = tmp_path + ".resume"
+        identity = _resume_identity(pkg_path, pkg, files, cnt_files)
+        plan_hash = identity["layout_sha256"]
+        resume_state = None
+        if opts.resume and os.path.isfile(checkpoint_path):
+            resume_state = _load_resume(checkpoint_path)
+            if resume_state.get("schema") != 1:
+                raise Fpkg2ZarError("The saved conversion checkpoint uses an unknown format.")
+            expected_options = {"level": opts.level, "include_sce_sys_meta": opts.include_sce_sys_meta,
+                                "verify": opts.verify, "only": list(opts.only)}
+            if resume_state.get("input_path") != os.path.abspath(pkg_path):
+                raise Fpkg2ZarError("This partial ZAR belongs to a different input package.")
+            if resume_state.get("out_path") != os.path.abspath(out_path):
+                raise Fpkg2ZarError("This partial ZAR belongs to a different output path.")
+            if resume_state.get("identity") != identity or resume_state.get("plan_sha256") != plan_hash:
+                raise Fpkg2ZarError("The input package has changed since this conversion was paused; refusing to resume it.")
+            if resume_state.get("options") != expected_options:
+                raise Fpkg2ZarError("Compression, metadata, or verification settings differ from the paused conversion. Restore its original settings to resume.")
+            if not os.path.isfile(tmp_path):
+                raise Fpkg2ZarError("The partial ZAR is missing; this conversion cannot be resumed.")
+            writer = ZArchiveWriter.resume_from_checkpoint(tmp_path, opts.level, threads, resume_state["writer"])
+            cursor = dict(resume_state["cursor"])
+            log("Validating saved conversion and partial ZAR…")
+            log("Checkpoint validated; resuming conversion.")
+        else:
+            if os.path.exists(tmp_path):
+                os.remove(tmp_path)
+            if os.path.exists(checkpoint_path):
+                os.remove(checkpoint_path)
+            writer = ZArchiveWriter(tmp_path, level=opts.level, threads=threads)
+            cursor = {"stage": "inner", "index": 0, "position": 0, "active": False}
+        hashes = ({p: bytes.fromhex(d) for p, d in resume_state.get("hashes", {}).items()}
+                  if opts.verify and resume_state else ({} if opts.verify else None))
         decode_pool = ThreadPoolExecutor(max_workers=threads, thread_name_prefix="kraken")
         pre = None
         try:
             for d in dirs:
                 writer.make_dir(d)
 
+            start_file = int(cursor.get("index", 0)) if cursor.get("stage") == "inner" else len(files)
+            if not 0 <= start_file <= len(files):
+                raise Fpkg2ZarError("The resume checkpoint points past the package file list.")
+            dedupe = {}
+            dedupe_path = {}
+            for f in files[:start_file]:
+                key = (f.logical, f.size)
+                if f.size and key in dedupe:
+                    writer.add_file_ref(f.path, dedupe[key], f.size)
+                    dedupe_path.setdefault(key, f.path)
+                else:
+                    offset = writer.input_offset
+                    writer.restore_file(f.path, offset, f.size)
+                    if f.size:
+                        dedupe[key] = offset
+                        dedupe_path[key] = f.path
+
+            active_file = bool(cursor.get("active")) and cursor.get("stage") == "inner"
+            active_position = int(cursor.get("position", 0)) if active_file else 0
+            if active_file:
+                if start_file >= len(files) or not 0 < active_position <= files[start_file].size:
+                    raise Fpkg2ZarError("The resume checkpoint has an invalid in-progress file position.")
+                f = files[start_file]
+                key = (f.logical, f.size)
+                if key in dedupe:
+                    raise Fpkg2ZarError("The resume checkpoint points into a duplicate file reference.")
+                offset = writer.input_offset
+                writer.start_file(f.path)
+                writer._current.size = active_position
+                writer._input_offset += active_position
+                if f.size:
+                    dedupe[key] = offset
+                    dedupe_path[key] = f.path
+
+            metadata_start = int(cursor.get("index", 0)) if cursor.get("stage") == "metadata" else 0
+            if cursor.get("stage") == "metadata":
+                for f in files[start_file:]:
+                    key = (f.logical, f.size)
+                    if f.size and key in dedupe:
+                        writer.add_file_ref(f.path, dedupe[key], f.size)
+                        dedupe_path.setdefault(key, f.path)
+                    else:
+                        offset = writer.input_offset
+                        writer.restore_file(f.path, offset, f.size)
+                        if f.size:
+                            dedupe[key] = offset
+                            dedupe_path[key] = f.path
+                metadata_start = int(cursor.get("index", 0))
+            if not 0 <= metadata_start <= len(cnt_files):
+                raise Fpkg2ZarError("The resume checkpoint points past the metadata file list.")
+            for p, data in cnt_files[:metadata_start]:
+                writer.restore_file(p, writer.input_offset, len(data))
+
+            if hashes is not None and resume_state:
+                required_hash_paths = {f.path for f in files[:start_file]}
+                if active_file:
+                    required_hash_paths.discard(files[start_file].path)
+                if cursor.get("stage") == "metadata":
+                    required_hash_paths.update(p for p, _ in cnt_files[:metadata_start])
+                if not required_hash_paths.issubset(hashes):
+                    raise Fpkg2ZarError("The resume checkpoint is missing verification records for completed files.")
+
+            prog.done = sum(f.size for f in files[:start_file])
+            if cursor.get("stage") == "metadata":
+                prog.done = sum(f.size for f in files)
+            if active_file:
+                prog.done += active_position
+            prog.done += sum(len(data) for _, data in cnt_files[:metadata_start])
+
             def sequence():
                 last = -1
-                keys = set()
-                for f in files:
-                    if f.size == 0 or (f.logical, f.size) in keys:
+                keys = {(f.logical, f.size) for f in files[:start_file] if f.size}
+                for idx in range(start_file, len(files)):
+                    f = files[idx]
+                    if not f.size or (f.logical, f.size) in keys:
                         continue
                     keys.add((f.logical, f.size))
-                    a = pkg.inner.find_block(f.logical)
+                    logical_start = f.logical + (active_position if active_file and idx == start_file else 0)
+                    if logical_start >= f.logical + f.size:
+                        continue
+                    a = pkg.inner.find_block(logical_start)
                     b = pkg.inner.find_block(f.logical + f.size - 1)
                     for i in range(a, b + 1):
                         if i != last:
@@ -250,28 +440,39 @@ def convert(pkg_path: str, out_path: str, opts: Optional[Options] = None, progre
                             last = i
 
             pre = _BlockPrefetcher(pkg, sequence(), decode_pool, window=threads * 3, cancel=cancel)
-            dedupe = {}       # (logical, size) -> stream offset of identical content (hard links)
-            dedupe_path = {}  # (logical, size) -> first path with that content
             blocks = pkg.inner.blocks
-            for f in files:
+            for file_index, f in enumerate(files):
+                if file_index < start_file:
+                    continue
                 if cancel.is_set():
                     raise Cancelled("cancelled")
+                if pause.is_set():
+                    cursor = {"stage": "inner", "index": file_index, "position": 0, "active": False}
+                    raise Paused("paused")
                 prog.current = f.path
                 key = (f.logical, f.size)
-                if f.size and key in dedupe:
+                is_active = active_file and file_index == start_file
+                if not is_active and f.size and key in dedupe:
                     writer.add_file_ref(f.path, dedupe[key], f.size)
                     if hashes is not None:
                         hashes[f.path] = hashes[dedupe_path[key]]
                     prog.done += f.size
                     on_file(f.path, f.size, "linked")
+                    cursor = {"stage": "inner", "index": file_index + 1, "position": 0, "active": False}
                     emit()
+                    if pause.is_set():
+                        raise Paused("paused")
                     continue
-                if f.size:
+                if not is_active and f.size:
                     dedupe[key] = writer.input_offset
                     dedupe_path[key] = f.path
-                writer.start_file(f.path)
+                if not is_active:
+                    writer.start_file(f.path)
                 h = hashlib.sha1() if hashes is not None else None
-                pos, end = f.logical, f.logical + f.size
+                pos = f.logical + (active_position if is_active else 0)
+                if h and is_active and active_position:
+                    _hash_partial_pkg(pkg, f, active_position, h)
+                end = f.logical + f.size
                 while pos < end:
                     i = pkg.inner.find_block(pos)
                     b = blocks[i]
@@ -285,10 +486,28 @@ def convert(pkg_path: str, out_path: str, opts: Optional[Options] = None, progre
                     pos += take
                     prog.done += take
                     emit()
+                    cursor = {"stage": "inner", "index": file_index,
+                              "position": pos - f.logical, "active": True}
+                    if pause.is_set():
+                        raise Paused("paused")
                 if h:
                     hashes[f.path] = h.digest()
                 on_file(f.path, f.size, "added")
-            for p, data in cnt_files:
+                writer._current = None
+                cursor = {"stage": "inner", "index": file_index + 1, "position": 0, "active": False}
+                active_file = False
+                active_position = 0
+                if pause.is_set():
+                    raise Paused("paused")
+            cursor = {"stage": "metadata", "index": metadata_start, "position": 0, "active": False}
+            for metadata_index, (p, data) in enumerate(cnt_files):
+                if metadata_index < metadata_start:
+                    continue
+                if cancel.is_set():
+                    raise Cancelled("cancelled")
+                if pause.is_set():
+                    cursor = {"stage": "metadata", "index": metadata_index, "position": 0, "active": False}
+                    raise Paused("paused")
                 prog.current = p
                 writer.start_file(p)
                 writer.append(data)
@@ -296,15 +515,52 @@ def convert(pkg_path: str, out_path: str, opts: Optional[Options] = None, progre
                     hashes[p] = hashlib.sha1(data).digest()
                 prog.done += len(data)
                 on_file(p, len(data), "metadata")
+                writer._current = None
+                cursor = {"stage": "metadata", "index": metadata_index + 1, "position": 0, "active": False}
+                if pause.is_set():
+                    raise Paused("paused")
             prog.phase = "Finalizing"
             prog.current = ""
             emit(True)
             writer.finalize()
+        except Paused:
+            if pre:
+                pre.close()
+            decode_pool.shutdown(wait=True, cancel_futures=True)
+            try:
+                writer_state = writer.pause_checkpoint()
+                _save_resume(checkpoint_path, {
+                    "schema": 1,
+                    "input_path": os.path.abspath(pkg_path),
+                    "out_path": os.path.abspath(out_path),
+                    "identity": identity,
+                    "plan_sha256": plan_hash,
+                    "options": {"level": opts.level, "include_sce_sys_meta": opts.include_sce_sys_meta,
+                                "verify": opts.verify, "only": list(opts.only)},
+                    "cursor": cursor,
+                    "hashes": {p: h.hex() for p, h in (hashes or {}).items()},
+                    "writer": writer_state,
+                })
+            except BaseException:
+                if not writer._closed:
+                    writer.abort()
+                for path in (tmp_path, checkpoint_path):
+                    try:
+                        os.remove(path)
+                    except OSError:
+                        pass
+                raise
+            log(f"Paused safely at {human(prog.done)}. Re-add this package and start conversion to resume.")
+            raise
         except BaseException:
             if pre:
                 pre.close()
             decode_pool.shutdown(wait=True, cancel_futures=True)
             writer.abort()
+            try:
+                os.remove(checkpoint_path)
+            except OSError:
+                pass
             raise
         decode_pool.shutdown(wait=True)
 
@@ -325,6 +581,10 @@ def convert(pkg_path: str, out_path: str, opts: Optional[Options] = None, progre
             os.replace(out_path + ".partial", out_path)
             os.remove(tmp_path)
         out_size = os.path.getsize(out_path)
+        try:
+            os.remove(checkpoint_path)
+        except OSError:
+            pass
         res = Result(out_path, len(files) + len(cnt_files), len(dirs), total, out_size, os.path.getsize(pkg_path),
                      time.monotonic() - t0, verified, warnings)
         ratio = (out_size / total * 100) if total else 0
@@ -456,16 +716,35 @@ def estimate_size(total_bytes: int, ratio: float, files: int) -> int:
 def inspect(pkg_path: str) -> dict:
     pkg = Package.open(pkg_path)
     try:
+        compatibility = {
+            "supported": True,
+            "structures": [
+                "PS5 fake package container",
+                "unencrypted outer PFS",
+                "NAPS image layout",
+                "flat inner PFS (mode 0x10)",
+            ],
+            "warnings": [],
+        }
+        if pkg.cnt.skipped_encrypted:
+            compatibility["warnings"].append(
+                f"{len(pkg.cnt.skipped_encrypted)} encrypted sce_sys metadata entr(y/ies) will be skipped."
+            )
         return {
             "content_id": pkg.cnt.content_id,
             "title": pkg.title(),
             "title_id": pkg.title_id(),
+            "package_version": pkg.package_version(),
+            "cover_art": pkg.cover_art(),
+            "metadata": pkg.metadata(),
+            "executable_sdks": pkg.executable_sdk_versions(),
             "pkg_size": pkg.src.len,
             "inner_size": pkg.inner.mount,
             "blocks": dict(pkg.inner.stats),
             "files": [(f.path, f.size) for f in sorted(pkg.files, key=lambda f: f.path)],
             "cnt_files": [(f"sce_sys/{c.name}", len(c.data)) for c in pkg.cnt.files],
             "encrypted_cnt": list(pkg.cnt.skipped_encrypted),
+            "compatibility": compatibility,
             "total": pkg.total_size,
         }
     finally:

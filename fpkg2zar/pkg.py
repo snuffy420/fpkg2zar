@@ -556,6 +556,7 @@ class InnerImage:
             raise FormatError("; ".join(problems))
         self.blocks = walks[0]
         self.mount = mount
+        self.compression_type = naps.compression_type
         self.stats = {"stored": 0, "kraken": 0, "sparse": 0}
         for b in self.blocks:
             if b.comp == 0:
@@ -716,6 +717,7 @@ class Package:
     inner: InnerImage
     files: list
     dirs: list = field(default_factory=list)
+    outer_mode: int = 0
 
     @staticmethod
     def open(path: str) -> "Package":
@@ -735,7 +737,7 @@ class Package:
                 raise FormatError("naps_pkg_layout.dat is implausibly large")
             inner = InnerImage(outer.file(img), nf.read_all())
             files = inner.files()
-            return Package(path, src, fih, cnt, inner, files, inner.dirs)
+            return Package(path, src, fih, cnt, inner, files, inner.dirs, outer.mode)
         except BaseException:
             src.close()
             raise
@@ -766,6 +768,138 @@ class Package:
     def title_id(self) -> str:
         cid = self.cnt.content_id
         return cid[7:16] if len(cid) >= 16 else ""
+
+    def metadata(self) -> dict:
+        """Return package params plus any explicit backport target metadata."""
+        import json
+        parsed = {}
+        for item in self.cnt.files:
+            if not item.name.lower().endswith(".json"):
+                continue
+            try:
+                data = json.loads(item.data.decode("utf-8", "replace"))
+            except (ValueError, TypeError):
+                continue
+            if isinstance(data, dict):
+                parsed[item.name.replace("\\", "/").rsplit("/", 1)[-1].lower()] = data
+        data = parsed.get("param.json", {})
+        if not isinstance(data, dict):
+            data = {}
+        result = {}
+        for key in ("titleId", "contentId", "contentVersion", "systemVersion",
+                    "requiredSystemSoftwareVersion", "category", "localizedParameters"):
+            value = data.get(key)
+            if key == "localizedParameters" and isinstance(value, dict):
+                default = value.get("defaultLanguage", "en-US")
+                localized = value.get(default, {})
+                if not isinstance(localized, dict):
+                    localized = next((v for v in value.values() if isinstance(v, dict)), {})
+                result["titleName"] = localized.get("titleName", "")
+                result["subtitle"] = localized.get("subTitle", "")
+            elif value is not None and isinstance(value, (str, int, float, bool)):
+                result[key] = value
+
+        # Some repackaging/backport workflows preserve the source params and
+        # write the patched params separately. Prefer an explicit target key;
+        # otherwise recognize a distinct target-param.json requirement.
+        target_keys = ("backportTargetFirmware", "backportFirmware", "targetFirmware",
+                       "minimumFirmware", "minFirmware", "requiredSystemSoftwareVersion")
+        for filename, candidate in parsed.items():
+            if filename == "param.json" or not isinstance(candidate, dict):
+                continue
+            for key in target_keys:
+                value = candidate.get(key)
+                if value not in (None, ""):
+                    result["backportTargetFirmware"] = value
+                    break
+            if "backportTargetFirmware" not in result and filename in ("target-param.json", "backport-param.json"):
+                value = candidate.get("requiredSystemSoftwareVersion")
+                if value not in (None, ""):
+                    result["backportTargetFirmware"] = value
+            if "backportTargetFirmware" in result:
+                break
+        for key in target_keys[:-1]:
+            value = data.get(key)
+            if value not in (None, ""):
+                result["backportTargetFirmware"] = value
+                break
+        return result
+
+    def package_version(self) -> str:
+        return str(self.metadata().get("contentVersion", ""))
+
+    def cover_art(self) -> bytes:
+        """Return the package icon image bytes if present."""
+        for preferred in ("icon0.png", "icon0.dds", "pic0.png", "pic0.dds"):
+            for item in self.cnt.files:
+                if item.name.lower() == preferred:
+                    return item.data
+        return b""
+
+    def executable_sdk_versions(self) -> list:
+        """Read SDK values from PS5 SCE process/module parameter segments."""
+        import struct
+
+        found = []
+        candidates = [f for f in self.files if f.path.lower() == "eboot.bin" or
+                      f.path.lower().endswith((".prx", ".sprx", ".elf"))]
+        sdk_names = {
+            0x01000050: "1.xx", 0x02000009: "2.xx", 0x03000027: "3.xx",
+            0x04000031: "4.xx", 0x05000033: "5.xx", 0x06000038: "6.xx",
+            0x07000038: "7.xx", 0x08000041: "8.xx", 0x09000040: "9.xx",
+            0x10000040: "10.xx",
+        }
+        for item in candidates:
+            # SCE SELF files can place the ELF header after their outer header.
+            head_len = min(item.size, 1 << 20)
+            if not head_len:
+                continue
+            head = self.inner.read_at(item.logical, head_len)
+            search_from = 0
+            while True:
+                elf_at = head.find(b"\x7fELF", search_from)
+                if elf_at < 0 or elf_at + 64 > len(head):
+                    break
+                search_from = elf_at + 4
+                if head[elf_at + 4] != 2 or head[elf_at + 5] != 1:
+                    continue  # only 64-bit little-endian ELF
+                phoff = struct.unpack_from("<Q", head, elf_at + 32)[0]
+                phentsize = struct.unpack_from("<H", head, elf_at + 54)[0]
+                phnum = struct.unpack_from("<H", head, elf_at + 56)[0]
+                if phentsize < 56 or phnum == 0 or phnum > 4096:
+                    continue
+                table_start = elf_at + phoff
+                table_end = table_start + phentsize * phnum
+                if table_end <= len(head):
+                    table = head[table_start:table_end]
+                elif phoff + phentsize * phnum <= item.size:
+                    table = self.inner.read_at(item.logical + phoff, phentsize * phnum)
+                else:
+                    continue
+                for index in range(phnum):
+                    at = index * phentsize
+                    p_type = struct.unpack_from("<I", table, at)[0]
+                    if p_type not in (0x61000001, 0x61000002):
+                        continue
+                    p_offset = struct.unpack_from("<Q", table, at + 8)[0]
+                    segment_at = elf_at + p_offset
+                    if segment_at + 16 <= len(head):
+                        segment = head[segment_at:segment_at + 16]
+                    elif p_offset + 16 <= item.size:
+                        segment = self.inner.read_at(item.logical + p_offset, 16)
+                    else:
+                        continue
+                    magic = struct.unpack_from("<I", segment, 0)[0]
+                    expected = 0x4942524F if p_type == 0x61000001 else 0x3C13F4BF
+                    if magic != expected:
+                        continue
+                    sdk = struct.unpack_from("<I", segment, 12)[0]
+                    if sdk:
+                        found.append({"file": item.path, "sdk": sdk,
+                                      "version": sdk_names.get(sdk, f"SDK 0x{sdk:08X}"),
+                                      "segment": "process" if p_type == 0x61000001 else "module"})
+                break
+        return found
 
     def close(self):
         self.src.close()

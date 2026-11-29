@@ -50,7 +50,8 @@ def main():
     # Archive the folder itself so the .7z unpacks into fpkg2zar/.
     subprocess.run([find_7z(), "a", "-t7z", "-mx=9", src, "fpkg2zar"], cwd=os.path.dirname(UPLOAD),
                    check=True, stdout=subprocess.DEVNULL)
-    shutil.copy2(exe, out)
+    release_exe = os.path.join(out, f"fPKG2Zar-{__version__}-windows.exe")
+    shutil.copy2(exe, release_exe)
 
     for name in sorted(os.listdir(out)):
         path = os.path.join(out, name)

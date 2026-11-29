@@ -12,3 +12,7 @@ class UnsupportedError(Fpkg2ZarError):
 
 class Cancelled(Fpkg2ZarError):
     """The user stopped the conversion."""
+
+
+class Paused(Fpkg2ZarError):
+    """The conversion stopped at a persisted safe restart point."""

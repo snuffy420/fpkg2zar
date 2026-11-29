@@ -1,7 +1,7 @@
 <p align="center"><img src="assets/icon.png" alt="fPKG2Zar icon" width="112"></p>
 <h1 align="center">fPKG2Zar</h1>
 <p align="center"><strong>PS5 fPKG to .zar, without extracting</strong></p>
-<p align="center">Windows · macOS · Linux · GUI and command line · Version 0.1.9 · by snuffy420 · zerØ software</p>
+<p align="center">Windows · macOS · Linux · GUI and command line · Version 0.2.8 · by snuffy420 · zerØ software</p>
 
 > **No proprietary code, no keys, no ROMs, no game data.** fPKG2Zar contains none of these and does no
 > decryption. It only reads **PS5 fake packages (fPKG)** that are already unencrypted, and only the ones you give it.
@@ -23,10 +23,10 @@ the size of the finished `.zar`.**
 
 | Package | What you get | Download |
 | --- | --- | --- |
-| **Windows portable** | One `.exe`, nothing to install, no Python needed | [fPKG2Zar-0.1.9-windows.exe](https://github.com/snuffy420/fpkg2zar/releases/download/v0.1.9/fPKG2Zar-0.1.9-windows.exe) |
-| **Source 7z** | Python source, `start.bat` / `start.sh`, native Kraken decoder, build scripts and documentation | [fpkg2zar-v0.1.9-source.7z](https://github.com/snuffy420/fpkg2zar/releases/download/v0.1.9/fpkg2zar-v0.1.9-source.7z) |
+| **Windows portable** | One `.exe`, nothing to install, no Python needed | [Latest Windows release](https://github.com/snuffy420/fpkg2zar/releases/latest) |
+| **Source 7z** | Python source, `start.bat` / `start.sh`, native Kraken decoder, build scripts and documentation | [Latest source release](https://github.com/snuffy420/fpkg2zar/releases/latest) |
 
-Checksums (`.sha256`) sit beside every download on the [release page](https://github.com/snuffy420/fpkg2zar/releases/tag/v0.1.9).
+Checksums (`.sha256`) sit beside every download on the [release page](https://github.com/snuffy420/fpkg2zar/releases/latest).
 macOS and Linux run from source; see [macOS](#macos) and [Linux](#linux) below.
 
 > **PS5 fPKGs only.** fPKG2Zar converts **PS5** fake packages and nothing else. The "f" stands for
@@ -44,8 +44,12 @@ macOS and Linux run from source; see [macOS](#macos) and [Linux](#linux) below.
 - Shows the **estimated `.zar` size** before you convert, for any compression level.
 - Optional **verification** re-reads every file from the finished archive and checks its SHA-1 against the package, plus the archive's built-in SHA-256.
 - Batch queue, drag and drop, live progress, speed, time left and free space at the output.
+- **Compatibility checks** explain known unsupported or malformed package structures before conversion.
+- **Pause and resume** saves a safe checkpoint when paused or when closing during conversion. Re-add the same package and click Convert to resume; the app validates the package and partial archive before continuing.
+- **GitHub update checker** shows release notes and installs portable Windows updates only after SHA-256 verification.
+- **Windows Explorer actions** can be enabled from About for inspect, convert, and convert using last settings.
 - A full **Log** tab that lists every file as it goes into the archive.
-- Temporary **AstroHybrid fix**: one tick applies the community workaround for AstroHybrid's `.zar` loading bug (its issue #272). It will be removed once AstroHybrid fixes it. Tick the box and it will ask you for your AstroHybrid.exe file to find and locate the needed files to replace.
+- Temporary **AstroHybrid fix**: one tick applies the community workaround for AstroHybrid's `.zar` loading bug (its issue #272). It will be removed once AstroHybrid fixes it.
 
 ![The Log tab lists every file as it is archived (made-up example game)](assets/screenshots/log.png)
 
@@ -80,7 +84,9 @@ More games will be added as they're tested.
 
 ### Portable (no Python needed)
 
-Download `fPKG2Zar-0.1.9-windows.exe` from the [releases page](https://github.com/snuffy420/fpkg2zar/releases) and run it. Nothing is installed.
+Download the latest `fPKG2Zar-*-windows.exe` from the [releases page](https://github.com/snuffy420/fpkg2zar/releases/latest) and run it. Nothing is installed.
+
+Use **About → Add Explorer actions** to add per-user right-click actions for `.pkg` files. fPKG2Zar checks GitHub Releases at startup; any update is SHA-256 verified before it replaces the current executable.
 
 ### From source
 

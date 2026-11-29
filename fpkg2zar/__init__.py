@@ -5,4 +5,4 @@ package and compressed into the archive as they are read, so the only disk
 space needed is the size of the finished .zar.
 """
 
-__version__ = "0.1.9"
+__version__ = "0.2.8"
